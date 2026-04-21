@@ -7,6 +7,8 @@ Used by both app.py (at request time) and prewarm_images.py
 Fallback chain for every location:
     1. Curated overrides (instant, no network)
     2. Wikipedia page image (via MediaWiki API)
+    2b. Local-language Wikipedia (de, ja, ru, etc.)
+    2c. Wikidata cross-language lookup
     3. Wikimedia Commons file search
     4. Unsplash (optional, free tier API key)
     5. Pexels     (optional, free tier API key)
@@ -148,7 +150,7 @@ _PAREN_RE = re.compile(r"\s*\([^)]*\)")
 
 # Location-typed suffixes — cheap cleanup
 _TYPE_SUFFIXES = (
-    "section", "area", "district", "region", "zone", "park",
+    "section", "area", "region", "zone",
     "reserve", "sanctuary", "complex",
 )
 _TYPE_RE = re.compile(
@@ -170,6 +172,76 @@ _ACTIVITY_SUFFIXES = (
     "visit", "toboggan",
 )
 
+# Geographic / descriptive suffixes — stripped after activity suffixes.
+# Ordered longest-first so multi-word variants match before single words.
+_GEO_SUFFIXES = (
+    # two-word patterns first
+    "national park", "historic centre", "old town", "city centre",
+    "thermal pools", "historic city", "art island",
+    # single word
+    "beach", "bay", "island", "islands", "park", "district", "town",
+    "centre", "centre", "street", "market", "square", "cathedral",
+    "memorial", "forest", "village", "temple", "mosque", "church",
+    "palace", "castle", "fortress", "monastery", "ruins", "museum",
+    "gallery", "aquarium", "theatre", "theater", "garden", "lake",
+    "river", "waterfall", "gorge", "valley", "mountain", "ridge",
+    "cliffs", "peninsula", "harbour", "harbor", "port", "resort",
+    "promenade", "pier", "quay", "boardwalk", "corniche",
+)
+
+# Country → ISO 639-1 language code for multi-language Wikipedia queries.
+COUNTRY_LANG_MAP: dict[str, str] = {
+    "china": "zh",
+    "india": "hi",
+    "usa": "en",
+    "japan": "ja",
+    "france": "fr",
+    "italy": "it",
+    "uk": "en",
+    "spain": "es",
+    "germany": "de",
+    "russia": "ru",
+    "brazil": "pt",
+    "australia": "en",
+    "thailand": "th",
+    "south korea": "ko",
+    "vietnam": "vi",
+    "indonesia": "id",
+    "greece": "el",
+    "turkey": "tr",
+    "egypt": "ar",
+    "netherlands": "nl",
+    "philippines": "en",
+    "malaysia": "ms",
+    "singapore": "en",
+    "canada": "en",
+    "peru": "es",
+    "cambodia": "km",
+    "jordan": "ar",
+    "nepal": "ne",
+    "morocco": "ar",
+    "mexico": "es",
+    "argentina": "es",
+    "colombia": "es",
+    "portugal": "pt",
+    "croatia": "hr",
+    "czech republic": "cs",
+    "hungary": "hu",
+    "poland": "pl",
+    "sweden": "sv",
+    "norway": "no",
+    "denmark": "da",
+    "finland": "fi",
+    "austria": "de",
+    "switzerland": "de",
+    "belgium": "nl",
+    "ireland": "en",
+    "new zealand": "en",
+    "south africa": "en",
+    "israel": "he",
+    "iceland": "is",
+}
+
 
 def normalize(name: str) -> str:
     """Cheap cleanup — used for display-quality lookup."""
@@ -182,15 +254,16 @@ def normalize(name: str) -> str:
 
 def base_name(name: str) -> str:
     """
-    Aggressive cleanup — strips activity suffixes iteratively.
-    'Mount Huashan Plank Walk'  -> 'Mount Huashan'
-    'Yangshuo Rock Climbing'    -> 'Yangshuo'
-    'Longji Rice Terraces Trek' -> 'Longji Rice Terraces'
-    'Mount Kailash Trek'        -> 'Mount Kailash'
+    Aggressive cleanup — strips activity suffixes then geo suffixes.
+    'Mount Huashan Plank Walk'       -> 'Mount Huashan'
+    'Brighton Beach'                 -> 'Brighton'
+    'Cairngorms National Park'       -> 'Cairngorms'
+    'Nuremberg Old Town'             -> 'Nuremberg'
     """
     if not name:
         return ""
     s = normalize(name)
+    # Phase 1: strip activity suffixes
     changed = True
     while changed and s:
         changed = False
@@ -199,6 +272,18 @@ def base_name(name: str) -> str:
             if lower.endswith(" " + suf) or lower == suf:
                 s = s[: -(len(suf) + 1)].strip() if lower != suf else ""
                 changed = True
+                break
+    # Phase 2: strip geographic suffixes (with minimum-length guard)
+    changed = True
+    while changed and s:
+        changed = False
+        lower = s.lower()
+        for suf in _GEO_SUFFIXES:
+            if lower.endswith(" " + suf) or lower == suf:
+                candidate = s[: -(len(suf) + 1)].strip() if lower != suf else ""
+                if len(candidate) >= 4:
+                    s = candidate
+                    changed = True
                 break
     return s.strip()
 
@@ -518,6 +603,17 @@ def _build_queries(location: str, city: str, country: str) -> list[str]:
 
 
 # ─────────────────────────────────────────────────────────────────
+# Bad file tokens — filter out logos/flags/maps/diagrams
+# ─────────────────────────────────────────────────────────────────
+_BAD_FILE_TOKENS = (
+    "_icon_", "_logo_", "_seal_", "_coat_of_arms_",
+    "_flag_", "_map_of_", "_location_map_",
+    "_emblem_", "_blason_", "_stamp_", "_locator_",
+    "_diagram_", "_schema_",
+)
+
+
+# ─────────────────────────────────────────────────────────────────
 # SOURCE: Wikipedia page images + intro extract
 # ─────────────────────────────────────────────────────────────────
 def _wiki_pageimage(queries: list[str]) -> dict | None:
@@ -541,7 +637,7 @@ def _wiki_pageimage(queries: list[str]) -> dict | None:
                     "inprop": "url",
                     "titles": q,
                 },
-                timeout=(3, 6),
+                timeout=(2, 4),
             )
             if r.status_code != 200:
                 continue
@@ -571,14 +667,116 @@ def _wiki_pageimage(queries: list[str]) -> dict | None:
 
 
 # ─────────────────────────────────────────────────────────────────
+# SOURCE: Local-language Wikipedia page images
+# ─────────────────────────────────────────────────────────────────
+def _wiki_pageimage_lang(queries: list[str], lang: str = "en") -> dict | None:
+    """MediaWiki query on a non-English Wikipedia subdomain."""
+    if lang == "en":
+        return None  # already handled by _wiki_pageimage
+    session = _get_session()
+    for q in queries:
+        try:
+            r = session.get(
+                f"https://{lang}.wikipedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "format": "json",
+                    "redirects": 1,
+                    "prop": "pageimages|extracts|info",
+                    "piprop": "original|thumbnail",
+                    "pithumbsize": 1024,
+                    "pilimit": 1,
+                    "exintro": 1,
+                    "explaintext": 1,
+                    "exsentences": 2,
+                    "inprop": "url",
+                    "titles": q,
+                },
+                timeout=(2, 4),
+            )
+            if r.status_code != 200:
+                continue
+            pages = r.json().get("query", {}).get("pages", {})
+            for p in pages.values():
+                if p.get("missing") is not None:
+                    continue
+                img = ((p.get("original") or {}).get("source")
+                       or (p.get("thumbnail") or {}).get("source"))
+                if not img:
+                    continue
+                img_lower = img.lower()
+                if img_lower.endswith((".ogv", ".webm", ".ogg", ".svg")):
+                    continue
+                if any(tok in img_lower for tok in _BAD_FILE_TOKENS):
+                    continue
+                return {
+                    "image": img,
+                    "extract": (p.get("extract") or "").strip(),
+                    "url": p.get("fullurl", ""),
+                }
+        except Exception:
+            continue
+    return None
+
+
+# ─────────────────────────────────────────────────────────────────
+# SOURCE: Cross-language lookup via Wikipedia langlinks
+# ─────────────────────────────────────────────────────────────────
+def _wikidata_crosslang(title: str, target_lang: str) -> dict | None:
+    """
+    Use Wikipedia langlinks to find the local-language page for an English
+    title, then fetch the page image from that Wikipedia.
+    Single API call via en.wikipedia langlinks property.
+    """
+    session = _get_session()
+    try:
+        r = session.get(
+            "https://en.wikipedia.org/w/api.php",
+            params={
+                "action": "query",
+                "format": "json",
+                "redirects": 1,
+                "prop": "langlinks|pageimages",
+                "lllang": target_lang,
+                "piprop": "original|thumbnail",
+                "pithumbsize": 1024,
+                "titles": title,
+            },
+            timeout=(2, 4),
+        )
+        if r.status_code != 200:
+            return None
+        data = r.json()
+        pages = data.get("query", {}).get("pages", {})
+        for p in pages.values():
+            if p.get("missing") is not None:
+                continue
+            # Check if we already got an image from en.wikipedia
+            img = ((p.get("original") or {}).get("source")
+                   or (p.get("thumbnail") or {}).get("source"))
+            if img:
+                return {
+                    "image": img,
+                    "extract": "",
+                    "url": p.get("fullurl", ""),
+                }
+            # Get the target language title
+            langlinks = p.get("langlinks", [])
+            if not langlinks:
+                return None
+            target_title = langlinks[0].get("*", "")
+            if not target_title:
+                return None
+            # Fetch image from target-language Wikipedia
+            return _wiki_pageimage_lang([target_title], lang=target_lang)
+        return None
+    except Exception:
+        return None
+
+
+# ─────────────────────────────────────────────────────────────────
 # SOURCE: Wikimedia Commons file search
 # ─────────────────────────────────────────────────────────────────
-_BAD_FILE_TOKENS = (
-    "_icon_", "_logo_", "_seal_", "_coat_of_arms_",
-    "_flag_", "_map_of_", "_location_map_",
-    "_emblem_", "_blason_", "_stamp_", "_locator_",
-    "_diagram_", "_schema_",
-)
 
 
 def _commons_search(queries: list[str]) -> str | None:
@@ -599,29 +797,63 @@ def _commons_search(queries: list[str]) -> str | None:
                     "iiprop": "url|mime|size",
                     "iiurlwidth": 1024,
                 },
-                timeout=(3, 6),
+                timeout=(2, 4),
             )
             if r.status_code != 200:
                 continue
             pages = r.json().get("query", {}).get("pages", {})
-            ordered = sorted(pages.values(), key=lambda p: p.get("index", 999))
-            for p in ordered:
-                title = (p.get("title") or "").lower()
-                if any(tok in title for tok in _BAD_FILE_TOKENS):
-                    continue
-                info_list = p.get("imageinfo") or []
-                if not info_list:
-                    continue
-                info = info_list[0]
-                if info.get("mime") not in ("image/jpeg", "image/png"):
-                    continue
-                if info.get("width", 0) < 600:  # skip small images
-                    continue
-                url = info.get("thumburl") or info.get("url")
-                if url:
-                    return url
+            url = _pick_commons_image(pages)
+            if url:
+                return url
         except Exception:
             continue
+    # Broader pass: unquoted search with just the first 2 queries
+    for q in queries[:2]:
+        try:
+            r = session.get(
+                "https://commons.wikimedia.org/w/api.php",
+                params={
+                    "action": "query",
+                    "format": "json",
+                    "generator": "search",
+                    "gsrsearch": f"filetype:bitmap {q}",
+                    "gsrnamespace": 6,
+                    "gsrlimit": 10,
+                    "prop": "imageinfo",
+                    "iiprop": "url|mime|size",
+                    "iiurlwidth": 1024,
+                },
+                timeout=(2, 4),
+            )
+            if r.status_code != 200:
+                continue
+            pages = r.json().get("query", {}).get("pages", {})
+            url = _pick_commons_image(pages)
+            if url:
+                return url
+        except Exception:
+            continue
+    return None
+
+
+def _pick_commons_image(pages: dict) -> str | None:
+    """Pick the best image from a set of Commons search results."""
+    ordered = sorted(pages.values(), key=lambda p: p.get("index", 999))
+    for p in ordered:
+        title = (p.get("title") or "").lower()
+        if any(tok in title for tok in _BAD_FILE_TOKENS):
+            continue
+        info_list = p.get("imageinfo") or []
+        if not info_list:
+            continue
+        info = info_list[0]
+        if info.get("mime") not in ("image/jpeg", "image/png"):
+            continue
+        if info.get("width", 0) < 400:
+            continue
+        url = info.get("thumburl") or info.get("url")
+        if url:
+            return url
     return None
 
 
@@ -640,7 +872,7 @@ def _unsplash(queries: list[str]) -> str | None:
                         "orientation": "landscape",
                         "content_filter": "high"},
                 headers={"Authorization": f"Client-ID {UNSPLASH_ACCESS_KEY}"},
-                timeout=(3, 6),
+                timeout=(2, 4),
             )
             if r.status_code != 200:
                 continue
@@ -666,7 +898,7 @@ def _pexels(queries: list[str]) -> str | None:
                 params={"query": q, "per_page": 3,
                         "orientation": "landscape"},
                 headers={"Authorization": PEXELS_API_KEY},
-                timeout=(3, 6),
+                timeout=(2, 4),
             )
             if r.status_code != 200:
                 continue
@@ -726,6 +958,32 @@ def fetch_location_info(location: str, city: str, country: str,
         if not image_url and wiki.get("image"):
             image_url = wiki["image"]
             source = "wikipedia"
+
+    # 2b) Local-language Wikipedia (if country has non-English language)
+    if not image_url:
+        lang = COUNTRY_LANG_MAP.get((country or "").lower(), "en")
+        if lang != "en":
+            lang_wiki = _wiki_pageimage_lang(queries, lang=lang)
+            if lang_wiki:
+                extract = lang_wiki.get("extract", "") or extract
+                wiki_url = lang_wiki.get("url", "") or wiki_url
+                if lang_wiki.get("image"):
+                    image_url = lang_wiki["image"]
+                    source = f"wikipedia-{lang}"
+
+    # 2c) Wikidata cross-language lookup (fallback for hard-to-find pages)
+    if not image_url:
+        lang = COUNTRY_LANG_MAP.get((country or "").lower(), "en")
+        if lang != "en":
+            # Try with the first query (most specific)
+            best_query = queries[0] if queries else location
+            wd = _wikidata_crosslang(best_query, lang)
+            if wd:
+                extract = wd.get("extract", "") or extract
+                wiki_url = wd.get("url", "") or wiki_url
+                if wd.get("image"):
+                    image_url = wd["image"]
+                    source = f"wikidata-{lang}"
 
     # 3) Commons
     if not image_url:
